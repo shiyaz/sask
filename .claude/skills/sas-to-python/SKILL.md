@@ -33,6 +33,7 @@ Read these based on what the SAS code contains:
 - **PROC statements** (SQL, SORT, MEANS, FREQ, TRANSPOSE, FORMAT, statistical): See [references/proc-patterns.md](references/proc-patterns.md)
 - **Macro facility** (%macro, %let, %do, macro vars, nested macros): See [references/macro-patterns.md](references/macro-patterns.md)
 - **Validation & testing** (comparison utilities, test patterns, gotchas): See [references/validation-testing.md](references/validation-testing.md)
+- **Infrastructure** (execution environment, BigQuery connectivity, Streamlit GUI, project structure): See [references/infrastructure.md](references/infrastructure.md)
 
 ## Bundled Scripts
 
@@ -95,5 +96,7 @@ PROC REG/GLM/LOGISTIC    → statsmodels (match SAS defaults!)
 %let                     → variable assignment
 %do loop                 → for loop (often replaced by single groupby)
 %if/%then                → if/elif/else
-LIBNAME                  → file path variables or SQLAlchemy engines
+LIBNAME                  → BigQueryLayer or file path config (see infrastructure.md)
+PROC SQL CONNECT TO      → BigQueryLayer.query() with parameterized SQL
+SAS EG / SAS Studio      → Streamlit app (see infrastructure.md)
 ```
