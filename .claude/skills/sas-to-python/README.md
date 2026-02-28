@@ -15,8 +15,17 @@ This skill provides expert guidance for converting SAS statistical programs to m
 │   ├── data-step-patterns.md      # DATA step conversions (RETAIN, FIRST./LAST., arrays, etc.)
 │   ├── proc-patterns.md           # PROC statement conversions (SQL, SORT, MEANS, etc.)
 │   ├── macro-patterns.md          # SAS macro facility conversions
+│   ├── infrastructure.md          # Data access, BigQuery, Streamlit, project structure
 │   └── validation-testing.md      # Testing strategies and validation utilities
 └── scripts/                        # Utility scripts
+    ├── data_access/               # Pluggable data access layer
+    │   ├── __init__.py            # Exports: DataLayer, create_data_layer, backends
+    │   ├── base.py                # DataLayer ABC + DatabaseDataLayer
+    │   ├── file_backend.py        # CSV / JSON / Parquet
+    │   ├── bigquery_backend.py    # Google BigQuery
+    │   ├── oracle_backend.py      # Oracle via oracledb + SQLAlchemy
+    │   ├── mssql_backend.py       # SQL Server via pyodbc + SQLAlchemy
+    │   └── factory.py             # create_data_layer(config) factory
     ├── sas_dates.py               # SAS date conversion utilities (INTNX, INTCK)
     └── compare_outputs.py         # Output validation and comparison tool
 ```
@@ -159,6 +168,43 @@ Covers:
 - Documentation templates
 
 ## Bundled Utilities
+
+### data_access (package)
+
+Pluggable data access layer that abstracts where data lives — the Python equivalent of SAS `LIBNAME`. Supports file-based sources (CSV, JSON, Parquet) and databases (BigQuery, Oracle, MSSQL) behind a unified interface.
+
+**Quick Start:**
+```python
+from data_access import create_data_layer
+
+# Configure once — from YAML, env vars, or dict
+dl = create_data_layer({"type": "file", "base_path": "/data"})
+# OR: {"type": "bigquery", "project": "my-proj", "default_dataset": "ds"}
+# OR: {"type": "oracle", "host": "...", "service_name": "...", "user": "...", "password": "..."}
+# OR: {"type": "mssql", "host": "...", "database": "...", "user": "...", "password": "..."}
+
+# Use the same interface everywhere
+df = dl.read_table("sales")
+dl.write_table(output, "summary")
+print(dl.list_tables())
+```
+
+**Class Hierarchy:**
+```
+DataLayer (ABC)               — read_table / write_table / table_exists / list_tables
+├── FileDataLayer             — CSV, JSON, Parquet (auto-detect priority: Parquet > CSV > JSON)
+└── DatabaseDataLayer (ABC)   — adds query / get_scalar / get_list
+    ├── BigQueryDataLayer     — Google BigQuery
+    ├── OracleDataLayer       — Oracle via oracledb + SQLAlchemy
+    └── MSSQLDataLayer        — SQL Server via pyodbc + SQLAlchemy
+```
+
+**Features:**
+- Backend-agnostic code: converted SAS programs accept `DataLayer` and work unchanged across all backends
+- Factory pattern: `create_data_layer(config)` instantiates the right backend from a config dict
+- Extensible: `register_backend("snowflake", "module", "Class")` to add custom backends
+- Lazy imports: missing optional dependencies (e.g. `oracledb`) only error when that backend is actually used
+- Full details: see [references/infrastructure.md §3](/.claude/skills/sas-to-python/references/infrastructure.md)
 
 ### sas_dates.py
 
@@ -368,6 +414,8 @@ PROC REG/GLM               → statsmodels (match defaults!)
 %let                       → variable assignment
 %do loop                   → for loop or single groupby
 %if/%then                  → if/elif/else
+LIBNAME                    → DataLayer (file/BigQuery/Oracle/MSSQL)
+PROC SQL CONNECT TO        → DatabaseDataLayer.query()
 ```
 
 ## Contributing

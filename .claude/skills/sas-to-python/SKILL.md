@@ -37,6 +37,7 @@ Read these based on what the SAS code contains:
 
 ## Bundled Scripts
 
+- `scripts/data_access/` — Pluggable data access layer supporting files (CSV, JSON, Parquet) and databases (BigQuery, Oracle, MSSQL). Provides a unified `DataLayer` interface so converted programs work against any backend without code changes. Use `from data_access import create_data_layer` with a config dict, or instantiate backends directly: `FileDataLayer`, `BigQueryDataLayer`, `OracleDataLayer`, `MSSQLDataLayer`. See [references/infrastructure.md §3](references/infrastructure.md) for full docs.
 - `scripts/compare_outputs.py` — Compare SAS vs Python output DataFrames. Run standalone: `python compare_outputs.py sas.csv python.csv --sort-by id --rtol 1e-10`. Import: `from compare_outputs import compare_dataframes`.
 - `scripts/sas_dates.py` — SAS date/datetime conversion utilities including INTNX and INTCK equivalents. Import: `from sas_dates import sas_date_to_python, intnx, intck`.
 
@@ -96,7 +97,7 @@ PROC REG/GLM/LOGISTIC    → statsmodels (match SAS defaults!)
 %let                     → variable assignment
 %do loop                 → for loop (often replaced by single groupby)
 %if/%then                → if/elif/else
-LIBNAME                  → BigQueryLayer or file path config (see infrastructure.md)
-PROC SQL CONNECT TO      → BigQueryLayer.query() with parameterized SQL
+LIBNAME                  → DataLayer (file/BigQuery/Oracle/MSSQL — see infrastructure.md §3)
+PROC SQL CONNECT TO      → DatabaseDataLayer.query() with parameterized SQL
 SAS EG / SAS Studio      → Streamlit app (see infrastructure.md)
 ```

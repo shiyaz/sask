@@ -1,14 +1,15 @@
-# Execution, BigQuery & Streamlit Integration
+# Execution, Data Access & Streamlit Integration
 
 ## Table of Contents
 1. [Project Structure](#project-structure)
 2. [Python Execution Environment](#execution)
-3. [BigQuery Connectivity](#bigquery)
-4. [Replacing SAS LIBNAME/PROC SQL CONNECT](#replacing-libname)
-5. [Streamlit GUI](#streamlit)
-6. [End-to-End Example](#e2e-example)
-7. [Configuration & Secrets Management](#config)
-8. [Dependencies](#dependencies)
+3. [Data Access Abstraction Layer](#data-access)
+4. [BigQuery Connectivity](#bigquery)
+5. [Replacing SAS LIBNAME/PROC SQL CONNECT](#replacing-libname)
+6. [Streamlit GUI](#streamlit)
+7. [End-to-End Example](#e2e-example)
+8. [Configuration & Secrets Management](#config)
+9. [Dependencies](#dependencies)
 
 ---
 
@@ -23,7 +24,14 @@ sas_migration/
 ├── config.yaml                 # runtime config (project, dataset, paths)
 ├── src/
 │   ├── __init__.py
-│   ├── data_layer.py           # BigQuery connection + query helpers
+│   ├── data_access/            # pluggable data layer (from skill)
+│   │   ├── __init__.py
+│   │   ├── base.py             # DataLayer ABC + DatabaseDataLayer
+│   │   ├── file_backend.py     # CSV / JSON / Parquet
+│   │   ├── bigquery_backend.py # Google BigQuery
+│   │   ├── oracle_backend.py   # Oracle via oracledb
+│   │   ├── mssql_backend.py    # SQL Server via pyodbc
+│   │   └── factory.py          # create_data_layer(config)
 │   ├── sas_dates.py            # date conversion utilities (from skill)
 │   ├── converted/              # converted SAS programs
 │   │   ├── __init__.py
@@ -84,35 +92,223 @@ Each converted SAS program should expose a standard interface:
 """Converted from: program_one.sas"""
 
 import pandas as pd
-from src.data_layer import BigQueryLayer
+from data_access import DataLayer
 
 
-def run(bq: BigQueryLayer, params: dict) -> dict[str, pd.DataFrame]:
+def run(dl: DataLayer, params: dict) -> dict[str, pd.DataFrame]:
     """Execute this program's logic.
 
     Args:
-        bq: BigQuery data layer for reading/writing.
+        dl: Data layer for reading/writing (any backend).
         params: Runtime parameters (dates, thresholds, etc.)
 
     Returns:
         Dict of output dataset name → DataFrame.
     """
-    # Read input
-    raw = bq.read_table("dataset.input_table")
+    # Read input — works identically whether dl is file, BigQuery, Oracle, or MSSQL
+    raw = dl.read_table("input_table")
 
     # ... conversion logic ...
 
     output = raw.groupby("region")["amount"].sum().reset_index()
 
     # Write output
-    bq.write_table(output, "dataset.output_table")
+    dl.write_table(output, "output_table")
 
     return {"output": output}
 ```
 
 ---
 
-## 3. BigQuery Connectivity {#bigquery}
+## 3. Data Access Abstraction Layer {#data-access}
+
+In SAS, `LIBNAME` abstracts where data lives — files, databases, anything — so programs just reference dataset names without caring about the underlying storage. The `data_access` package provides the same capability for Python.
+
+### Class Hierarchy
+
+```
+DataLayer (ABC)               — universal read / write / exists / list
+├── FileDataLayer             — CSV, JSON, Parquet files in a directory
+└── DatabaseDataLayer (ABC)   — adds SQL: query / get_scalar / get_list
+    ├── BigQueryDataLayer     — Google BigQuery
+    ├── OracleDataLayer       — Oracle via oracledb + SQLAlchemy
+    └── MSSQLDataLayer        — SQL Server via pyodbc + SQLAlchemy
+```
+
+### Core Interface (DataLayer)
+
+Every backend implements these four methods:
+
+| Method | Signature | SAS Equivalent |
+|--------|-----------|----------------|
+| `read_table` | `(name, columns?, where?, limit?) → DataFrame` | `SET lib.dataset` |
+| `write_table` | `(df, name, if_exists?) → None` | `DATA lib.output; SET …;` |
+| `table_exists` | `(name) → bool` | `%sysfunc(exist(lib.ds))` |
+| `list_tables` | `() → list[str]` | `PROC DATASETS lib=…` |
+
+Database backends (`DatabaseDataLayer`) add:
+
+| Method | Signature | SAS Equivalent |
+|--------|-----------|----------------|
+| `query` | `(sql, params?, max_rows?) → DataFrame` | `PROC SQL CONNECT TO …` |
+| `get_scalar` | `(sql, params?) → value` | `SELECT val INTO :var` |
+| `get_list` | `(sql, params?) → list` | `SELECT col INTO :v1-:vN` |
+
+### Quick Start
+
+```python
+from data_access import create_data_layer
+
+# Option 1: File-based (CSV/JSON/Parquet in a directory)
+dl = create_data_layer({
+    "type": "file",
+    "base_path": "/data/sas_migration",
+    "default_format": "csv",
+})
+
+# Option 2: BigQuery
+dl = create_data_layer({
+    "type": "bigquery",
+    "project": "actuarial-prod",
+    "default_dataset": "phi_model",
+    "location": "EU",
+})
+
+# Option 3: Oracle
+dl = create_data_layer({
+    "type": "oracle",
+    "host": "oracle-server.company.com",
+    "port": 1521,
+    "service_name": "PRODDB",
+    "user": "myuser",
+    "password": "mypass",
+    "schema": "SAS_SCHEMA",
+})
+
+# Option 4: SQL Server
+dl = create_data_layer({
+    "type": "mssql",
+    "host": "sql-server.company.com",
+    "database": "SAS_Migration",
+    "user": "myuser",
+    "password": "mypass",
+})
+
+# All backends use the same interface
+df = dl.read_table("sales")
+dl.write_table(output_df, "summary")
+print(dl.list_tables())
+```
+
+### Converted Program Interface
+
+Programs accept a `DataLayer` instead of a specific backend, so the same code runs against files, BigQuery, Oracle, or MSSQL:
+
+```python
+from data_access import DataLayer
+
+def run(dl: DataLayer, params: dict) -> dict[str, pd.DataFrame]:
+    raw = dl.read_table("input_table")
+    # ... processing ...
+    dl.write_table(output, "output_table")
+    return {"output": output}
+```
+
+When a program needs SQL, it can use `isinstance` to check for database capability:
+
+```python
+from data_access import DatabaseDataLayer
+
+def run(dl: DataLayer, params: dict) -> dict[str, pd.DataFrame]:
+    if isinstance(dl, DatabaseDataLayer):
+        # Use SQL for complex queries
+        df = dl.query("SELECT ... FROM ... WHERE ...", params={...})
+    else:
+        # Fall back to read_table + pandas filtering
+        df = dl.read_table("source", where="status == 'ACTIVE'")
+    ...
+```
+
+### File Backend Details
+
+`FileDataLayer` maps table names to files in a directory:
+
+- **Auto-detection priority**: Parquet > CSV > JSON — `read_table("sales")` picks the best available format
+- **Write format**: Controlled by `default_format` config (default: `"csv"`)
+- **Filtering**: The `where` parameter uses pandas `DataFrame.query()` syntax (not SQL)
+- **Append**: `write_table(df, "name", if_exists="append")` loads the existing file, concatenates, and rewrites
+
+```python
+# SAS: libname mylib '/data/files';
+# SAS: data work.df; set mylib.sales; where region = 'NORTH'; run;
+dl = FileDataLayer(base_path="/data/files")
+df = dl.read_table("sales", where="region == 'NORTH'")
+```
+
+### Configuration via config.yaml
+
+```yaml
+# File backend
+data_layer:
+  type: file
+  base_path: /data/sas_migration
+  default_format: csv
+
+# BigQuery backend
+data_layer:
+  type: bigquery
+  project: actuarial-prod
+  default_dataset: phi_model
+  location: EU
+
+# Oracle backend
+data_layer:
+  type: oracle
+  host: oracle-server.company.com
+  port: 1521
+  service_name: PRODDB
+  user: ${ORACLE_USER}
+  password: ${ORACLE_PASSWORD}
+  schema: SAS_DATA
+
+# MSSQL backend
+data_layer:
+  type: mssql
+  host: sql-server.company.com
+  port: 1433
+  database: SAS_Migration
+  driver: ODBC Driver 18 for SQL Server
+  user: ${MSSQL_USER}
+  password: ${MSSQL_PASSWORD}
+  schema: dbo
+```
+
+Load and use:
+
+```python
+import yaml
+from data_access import create_data_layer
+
+with open("config.yaml") as f:
+    cfg = yaml.safe_load(f)
+
+dl = create_data_layer(cfg["data_layer"])
+```
+
+### Registering Custom Backends
+
+Extend the factory with your own backends:
+
+```python
+from data_access import register_backend
+
+register_backend("snowflake", "my_backends.snowflake", "SnowflakeDataLayer")
+dl = create_data_layer({"type": "snowflake", "account": "xy12345", ...})
+```
+
+---
+
+## 4. BigQuery Connectivity {#bigquery}
 
 ### Install Dependencies
 
@@ -335,7 +531,7 @@ def _infer_bq_type(value) -> str:
 
 ---
 
-## 4. Replacing SAS LIBNAME / PROC SQL CONNECT {#replacing-libname}
+## 5. Replacing SAS LIBNAME / PROC SQL CONNECT {#replacing-libname}
 
 ### LIBNAME → BigQueryLayer
 
@@ -403,7 +599,7 @@ regions = bq.get_list("SELECT DISTINCT region FROM accounts")
 
 ---
 
-## 5. Streamlit GUI {#streamlit}
+## 6. Streamlit GUI {#streamlit}
 
 ### Install
 
@@ -569,7 +765,7 @@ streamlit run app.py --server.headless true --server.address 0.0.0.0
 
 ---
 
-## 6. End-to-End Example {#e2e-example}
+## 7. End-to-End Example {#e2e-example}
 
 ### SAS Original
 
@@ -616,16 +812,16 @@ Validation status: VALIDATED
 
 import pandas as pd
 import logging
-from src.data_layer import BigQueryLayer
+from data_access import DataLayer, DatabaseDataLayer
 
 logger = logging.getLogger(__name__)
 
 
-def run(bq: BigQueryLayer, params: dict) -> dict[str, pd.DataFrame]:
+def run(dl: DataLayer, params: dict) -> dict[str, pd.DataFrame]:
     """Generate monthly PHI portfolio summary.
 
     Args:
-        bq: BigQuery data layer.
+        dl: Data layer (any backend — file, BigQuery, Oracle, MSSQL).
         params: Must include 'run_date' (YYYY-MM-DD string).
 
     Returns:
@@ -633,15 +829,21 @@ def run(bq: BigQueryLayer, params: dict) -> dict[str, pd.DataFrame]:
     """
     run_date = params["run_date"]
 
-    # PROC SQL CONNECT TO → bq.query()
-    policies = bq.query(
-        """
-        SELECT policy_id, status, premium, inception_date
-        FROM active_policies
-        WHERE valuation_date = @run_date
-        """,
-        params={"run_date": run_date},
-    )
+    # Read input — use SQL if available, otherwise read_table
+    if isinstance(dl, DatabaseDataLayer):
+        policies = dl.query(
+            """
+            SELECT policy_id, status, premium, inception_date
+            FROM active_policies
+            WHERE valuation_date = :run_date
+            """,
+            params={"run_date": run_date},
+        )
+    else:
+        policies = dl.read_table(
+            "active_policies",
+            where=f"valuation_date == '{run_date}'",
+        )
     logger.info("Loaded %d active policies for %s", len(policies), run_date)
 
     # PROC MEANS → groupby().agg()
@@ -656,8 +858,8 @@ def run(bq: BigQueryLayer, params: dict) -> dict[str, pd.DataFrame]:
     )
     summary["run_date"] = pd.Timestamp(run_date)
 
-    # DATA bq.monthly_summary → bq.write_table()
-    bq.write_table(summary, "monthly_summary", if_exists="replace")
+    # Write output
+    dl.write_table(summary, "monthly_summary", if_exists="replace")
     logger.info("Wrote %d summary rows to monthly_summary", len(summary))
 
     return {"policies": policies, "summary": summary}
@@ -665,13 +867,16 @@ def run(bq: BigQueryLayer, params: dict) -> dict[str, pd.DataFrame]:
 
 ---
 
-## 7. Configuration & Secrets Management {#config}
+## 8. Configuration & Secrets Management {#config}
 
 ### config.yaml
 
 ```yaml
 # Runtime configuration — replaces SAS AUTOEXEC and %let statements
-bigquery:
+
+# Data layer — choose one backend (see §3 Data Access Abstraction Layer)
+data_layer:
+  type: bigquery
   project: "actuarial-prod"
   default_dataset: "phi_model"
   location: "EU"
@@ -708,32 +913,51 @@ GOOGLE_APPLICATION_CREDENTIALS=/path/to/service-account-key.json
 
 ---
 
-## 8. Dependencies {#dependencies}
+## 9. Dependencies {#dependencies}
 
 ### requirements.txt
 
 ```
+# Core
 pandas>=2.0
 numpy>=1.24
-google-cloud-bigquery>=3.10
-pandas-gbq>=0.19
-db-dtypes>=1.1
 pyarrow>=12.0
 sqlalchemy>=2.0
-streamlit>=1.30
-plotly>=5.15
 pyyaml>=6.0
 python-dotenv>=1.0
 pytest>=7.0
-scipy>=1.10         # for statistical PROCs
-statsmodels>=0.14   # for PROC REG/GLM/LOGISTIC
-scikit-learn>=1.3   # for PROC FASTCLUS
+
+# Statistical PROCs
+scipy>=1.10
+statsmodels>=0.14
+scikit-learn>=1.3
+
+# Streamlit GUI
+streamlit>=1.30
+plotly>=5.15
+
+# Data access backends (install only what you need)
+# BigQuery:
+google-cloud-bigquery>=3.10
+pandas-gbq>=0.19
+db-dtypes>=1.1
+# Oracle:
+oracledb>=2.0
+# SQL Server:
+pyodbc>=5.0
 ```
 
 ### Install
 
 ```bash
+# Core + all backends
 pip install -r requirements.txt
+
+# Or install only the backend you need
+pip install pandas numpy pyarrow sqlalchemy pyyaml                # core
+pip install google-cloud-bigquery pandas-gbq db-dtypes            # + BigQuery
+pip install oracledb                                               # + Oracle
+pip install pyodbc                                                 # + MSSQL
 
 # BigQuery auth setup (one-time)
 gcloud auth application-default login
